@@ -2415,6 +2415,64 @@ function iniciarHeartbeat(protocolo){if(meusLocks[protocolo])return;meusLocks[pr
 },60000);_lockIniciadoEm[protocolo]=Date.now();atualizarChipOperador();}
 function pararHeartbeat(protocolo){if(meusLocks[protocolo]){clearInterval(meusLocks[protocolo]);delete meusLocks[protocolo];atualizarChipOperador();}}
 
+/* ══ EXPIRAÇÃO AUTOMÁTICA DA EXECUÇÃO ══
+   Passou de EXEC_MAX_MIN minutos em execução → o lock é liberado e o card volta a "iniciar execução". */
+var EXEC_MAX_MIN = 30;
+var _execExpirados = {};   /* protocolo → "sessionId|início" do lock que já foi liberado por tempo */
+
+function _chaveLock(p) { return (p.lock.sessionId || "") + "|" + (p.lock.iniciadoEm || p.iniciadoEm || ""); }
+
+function _lockExpirou(p) {
+  if (!p || !p.lock || isConcluido(p) || p.lock._otimista) return false;
+  if (_aguardandoConclusao[p.protocolo]) return false;           /* conclusão em andamento: não mexe */
+  var iso = p.lock.iniciadoEm || p.iniciadoEm;                    /* só início real; nunca o heartbeat */
+  if (!iso) return false;
+  var ini = new Date(iso).getTime();
+  if (isNaN(ini)) return false;
+  return Date.now() - ini > EXEC_MAX_MIN * 60000;
+}
+
+/* Devolve a lista sem os locks vencidos e pede ao servidor para liberá-los. */
+function _expirarExecucoes(lista) {
+  var mudou = false;
+  var nova = lista.map(function(p) {
+    if (!p.lock) { delete _execExpirados[p.protocolo]; return p; }
+    var ja = _execExpirados[p.protocolo] === _chaveLock(p);
+    if (!ja && !_lockExpirou(p)) return p;
+    mudou = true;
+    if (!ja) {
+      var lk = p.lock, prot = p.protocolo;
+      _execExpirados[prot] = _chaveLock(p);
+      if (isMinhaExecucao(lk, false)) {
+        pararHeartbeat(prot);
+        delete _lockIniciadoEm[prot];
+        toast("<i class='fa-solid fa-clock'></i> Execução de " + safeText(prot) + " passou de " + EXEC_MAX_MIN + " min e foi liberada. Inicie de novo se ainda estiver no local.", "erro", 8000);
+      }
+      postLock({ acao: "liberar", protocolo: prot, sessionId: lk.sessionId }).then(function(res) {
+        if (!res || !res.ok) delete _execExpirados[prot];          /* falhou: tenta de novo no próximo ciclo */
+      }).catch(function() { delete _execExpirados[prot]; });
+    }
+    return Object.assign({}, p, { lock: null });
+  });
+  return { lista: nova, mudou: mudou };
+}
+
+/* Confere a cada 20 s (não depende do refresh de dados) */
+function _verificarExpiracaoExecucoes() {
+  if (!_ultimaLista || !_ultimaLista.length) return;
+  var r = _expirarExecucoes(_ultimaLista);
+  if (!r.mudou) return;
+  _ultimaLista = r.lista;
+  renderFiltrado(_ultimaLista);
+  renderTablet(_ultimaLista);
+  if (_protocoloSelecionado) {
+    for (var i = 0; i < _ultimaLista.length; i++) {
+      if (_ultimaLista[i].protocolo === _protocoloSelecionado) { selecionarProtocolo(_ultimaLista[i]); break; }
+    }
+  }
+  renderOperadoresOnline(_presencasCache);
+}
+
 /* ══ MODAL INICIAR ══ */
 function abrirModal(protocolo,endereco){protocoloPendente=protocolo;enderecoPendente=endereco;document.getElementById("modalTitulo").textContent="Iniciar execução?";document.getElementById("modalSub").textContent="Protocolo "+protocolo+"\n"+endereco+"\n\nOperador: "+(getOperador()||"não identificado")+"\n\nO serviço ficará marcado como Em Execução.";document.getElementById("modalOverlay").classList.add("open");}
 function fecharModal(){document.getElementById("modalOverlay").classList.remove("open");protocoloPendente=null;}
@@ -2997,6 +3055,7 @@ function render(lista){
     });
   }
 
+  lista = _expirarExecucoes(lista).lista;   /* execução > EXEC_MAX_MIN volta para a fila */
   _ultimaLista = lista;
   _limparCacheLocksAntigos(lista);
 
@@ -3189,6 +3248,7 @@ window.addEventListener("beforeunload",function(e){
 carregarDados();
 iniciarTimerAoVivo();
 setInterval(carregarDados,REFRESH_INTERVAL);
+setInterval(_verificarExpiracaoExecucoes,20000);
 document.addEventListener('visibilitychange',function(){if(document.visibilityState==='visible'){carregarDados();Object.keys(meusLocks).forEach(function(prot){postLock({acao:'heartbeat',protocolo:prot,sessionId:SESSION_ID});});}});
 
 /* ══ EDITAR ENDEREÇO ══ */
